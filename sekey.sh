@@ -1,33 +1,40 @@
 #!/bin/sh
+set -eu
+umask 077
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 
 PROGRAM=${0##*/}
-VERSION=0.1.1
-PROVIDER=/usr/lib/ssh-keychain.dylib
+VERSION=0.2.0
+SYSTEM_PROVIDER=/usr/lib/ssh-keychain.dylib
+P384_PROVIDER=
 SC_AUTH=/usr/sbin/sc_auth
 SSH_ADD=/usr/bin/ssh-add
 SSH_KEYGEN=/usr/bin/ssh-keygen
-TRUE=/usr/bin/true
 
-TEMP_DIR=
-EXPORT_PID=
+# ssh-add invokes this script as askpass. The selection contains public hashes only.
+if [ -n "$P384_PROVIDER" ] && [ -n "${SEKEY_SELECTION:-}" ] &&
+	[ "${SSH_ASKPASS:-}" = "$0" ] && [ "${SSH_ASKPASS_REQUIRE:-}" = force ]; then
+	printf '%s\n' "$SEKEY_SELECTION"
+	exit 0
+fi
 
 usage() {
 	cat <<EOF
 Usage: $PROGRAM OPTION
 
-Manage non-exportable SSH keypairs in Apple Secure Enclave.
+Manage non-exportable SSH keypairs on macOS.
 
 Options:
   -h, --help                    Show this help
       --version                 Show program version
-  -l, --list-keys               List SSH keypairs in Apple Secure Enclave
-  -c, --generate-keypair LABEL  Generate a Touch ID-protected keypair
+  -l, --list-keys               List non-exportable SSH keypairs
+  -c, --generate-keypair LABEL${P384_PROVIDER:+ [--p384]}
+                                Generate a Touch ID-protected keypair (default: P-256)
   -d, --delete-keypair HASH     Delete a keypair after confirmation
   -e, --export-key HASH         Export and print a public key
   -a, --add-to-agent            Add all SSH-compatible keypairs to ssh-agent
 
-HASH is the 40-character public key hash shown by --list-keys, is used in
---delete-keypair, --export-key.
+HASH is the 40-character public key hash shown by --list-keys.
 
 Requires macOS 26 or newer. Do not run with sudo.
 
@@ -36,192 +43,144 @@ Version:
 EOF
 }
 
-error() {
-	printf '%s: %s\n' "$PROGRAM" "$*" >&2
-}
-
 fail() {
-	error "$*"
+	printf '%s: %s\n' "$PROGRAM" "$*" >&2
 	exit 1
 }
 
 usage_error() {
-	error "$*"
+	printf '%s: %s\n' "$PROGRAM" "$*" >&2
 	printf "Try '%s --help' for more information.\n" "$PROGRAM" >&2
 	exit 2
 }
 
-cleanup() {
-	cleanup_pid=$EXPORT_PID
-	EXPORT_PID=
-	if [ -n "$cleanup_pid" ]; then
-		kill "$cleanup_pid" 2>/dev/null || :
-		wait "$cleanup_pid" 2>/dev/null || :
-	fi
-
-	cleanup_dir=$TEMP_DIR
-	TEMP_DIR=
-	if [ -n "$cleanup_dir" ]; then
-		rm -rf "$cleanup_dir"
-	fi
-}
-
-trap cleanup 0
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
 preflight() {
-	if [ "$(/usr/bin/uname -s 2>/dev/null)" != Darwin ]; then
-		fail 'this operation requires macOS'
-	fi
-
-	macos_version=$(/usr/bin/sw_vers -productVersion 2>/dev/null) ||
-		fail 'could not determine the macOS version'
-	macos_major=${macos_version%%.*}
-	case $macos_major in
-		'' | *[!0123456789]*)
-			fail "unsupported macOS version: $macos_version"
-			;;
-	esac
-	[ "$macos_major" -ge 26 ] ||
+	[ "$(uname -s)" = Darwin ] || fail 'this operation requires macOS'
+	macos_version=$(sw_vers -productVersion) || fail 'could not determine the macOS version'
+	[ "${macos_version%%.*}" -ge 26 ] ||
 		fail "macOS 26 or newer is required (found $macos_version)"
-
-	user_id=$(/usr/bin/id -u 2>/dev/null) || fail 'could not determine user ID'
-	if [ "$user_id" -eq 0 ] || [ -n "${SUDO_USER:-}" ] ||
-		[ -n "${SUDO_UID:-}" ]; then
+	user_id=$(id -u) || fail 'could not determine user ID'
+	if [ "$user_id" -eq 0 ] || [ -n "${SUDO_USER:-}${SUDO_UID:-}" ]; then
 		fail 'do not run this script as root or with sudo'
 	fi
-
 	[ -x "$SC_AUTH" ] || fail "required Apple command not found: $SC_AUTH"
 }
 
-capture_identities() {
-	if [ -z "$TEMP_DIR" ]; then
-		TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sekey.XXXXXXXX") ||
-			fail 'could not create a temporary directory'
-	fi
-
-	"$SC_AUTH" list-ctk-identities >"$TEMP_DIR/identities"
-	capture_status=$?
-	if [ "$capture_status" -ne 0 ]; then
-		error 'could not list SSH keypairs'
-		return "$capture_status"
-	fi
+require_p384_provider() {
+	[ -f "$P384_PROVIDER" ] && [ -r "$P384_PROVIDER" ] && [ ! -L "$P384_PROVIDER" ] ||
+		fail "P-384 requires sekey provider at $P384_PROVIDER"
 }
 
 validate_hash() {
 	HASH=$1
 	case $HASH in
 		'' | *[!0123456789abcdefABCDEF]*)
-			usage_error 'HASH must contain exactly 40 hexadecimal characters'
-			;;
+			usage_error 'HASH must contain exactly 40 hexadecimal characters' ;;
 	esac
-	[ "${#HASH}" -eq 40 ] ||
-		usage_error 'HASH must contain exactly 40 hexadecimal characters'
+	[ "${#HASH}" -eq 40 ] || usage_error 'HASH must contain exactly 40 hexadecimal characters'
 	HASH=$(printf '%s' "$HASH" | tr '[:lower:]' '[:upper:]')
 }
 
-find_identity() {
-	find_type=$1
-	awk -v hash="$HASH" -v type="$find_type" '
-		toupper($2) == hash &&
-		((type == "non-exportable" && $1 ~ /-ne$/) || $1 == type) {
-			print
-			matches++
+capture_identities() {
+	preflight
+	TEMP_DIR=$(mktemp -d /tmp/sekey.XXXXXXXX) || fail 'could not create a temporary directory'
+	trap 'rm -rf "$TEMP_DIR"' EXIT
+	trap 'exit 129' HUP
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	"$SC_AUTH" list-ctk-identities > "$TEMP_DIR/all" || fail 'could not list SSH keypairs'
+	# Reject ambiguous hashes even when the other row is an exportable key.
+	awk -v p384="$P384_PROVIDER" -v target="${1:-}" '
+		length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ {
+			h = toupper($2)
+			seen[h]++
+			if (target != "" && ("x" h) != ("x" target)) next
+			if ($1 != "p-256-ne" && !(p384 != "" && $1 == "p-384-ne")) next
+			$2 = h
+			order[++n] = h
+			row[h] = $0
 		}
-		END { exit matches == 1 ? 0 : 1 }
-	' "$TEMP_DIR/identities" >"$TEMP_DIR/match"
+		END { for (i = 1; i <= n; i++) if (seen[order[i]] == 1) print row[order[i]] }
+	' "$TEMP_DIR/all" > "$TEMP_DIR/identities"
+	if [ -n "${1:-}" ] && [ ! -s "$TEMP_DIR/identities" ]; then
+		fail "no unique non-exportable keypair found for hash $1"
+	fi
+	: > "$TEMP_DIR/identity-map"
+	: > "$TEMP_DIR/p384.pub"
+	if grep -q '^p-384-ne ' "$TEMP_DIR/identities"; then
+		require_p384_provider
+		map_p384
+	fi
+	if grep -q '^p-256-ne ' "$TEMP_DIR/identities"; then
+		map_p256
+	fi
 }
 
-build_identity_map() {
-	: >"$TEMP_DIR/identity-map"
-	"$SC_AUTH" list-ctk-identities -t ssh >"$TEMP_DIR/ssh-identities" ||
-		return $?
-
+map_p256() {
+	"$SC_AUTH" list-ctk-identities -t ssh > "$TEMP_DIR/ssh-identities" || fail 'could not list SSH fingerprints'
 	awk '
-		function signature(    value, field) {
-			value = $1
-			for (field = 3; field <= NF; field++)
-				value = value SUBSEP $field
-			return value
+		$1 != "p-256-ne" { next }
+		{
+			value = ""
+			for (field = 3; field <= NF; field++) value = value SUBSEP $field
 		}
 		FILENAME == ARGV[1] {
-			if (FNR > 1 && $1 == "p-256-ne") {
-				value = signature()
-				hash = toupper($2)
-				default_count[value]++
-				hash_count[hash]++
-				default_hash[value] = hash
-			}
+			count[value]++
+			hash[value] = toupper($2)
 			next
 		}
-		FNR > 1 && $1 == "p-256-ne" && $2 ~ /^SHA256:/ {
-			value = signature()
-			ssh_count[value]++
-			fingerprint_count[$2]++
-			ssh_fingerprint[value] = $2
-		}
+		$2 ~ /^SHA256:/ { matches[value]++; seen[$2]++; fp[value] = $2 }
 		END {
-			for (value in default_hash) {
-				hash = default_hash[value]
-				fingerprint = ssh_fingerprint[value]
-				if (default_count[value] == 1 && ssh_count[value] == 1 &&
-				    hash_count[hash] == 1 && fingerprint_count[fingerprint] == 1)
-					print hash, fingerprint
-			}
+			for (v in hash)
+				if (count[v] == 1 && matches[v] == 1 && seen[fp[v]] == 1) print hash[v], fp[v]
 		}
-	' "$TEMP_DIR/identities" "$TEMP_DIR/ssh-identities" \
-		>"$TEMP_DIR/identity-map"
+	' "$TEMP_DIR/all" "$TEMP_DIR/ssh-identities" >> "$TEMP_DIR/identity-map"
 }
 
-find_ssh_fingerprint() {
-	SSH_FINGERPRINT=$(awk -v hash="$HASH" '
-		toupper($1) == hash { print $2 }
-	' "$TEMP_DIR/identity-map")
-	case $SSH_FINGERPRINT in
-		SHA256:?*) return 0 ;;
-		*) return 1 ;;
-	esac
+map_p384() {
+	"$SC_AUTH" list-ctk-identities -t sha256 > "$TEMP_DIR/sha256" || fail 'could not list public key hashes'
+	SSH_ASKPASS_REQUIRE=force SSH_ASKPASS=/usr/bin/false \
+		"$SSH_KEYGEN" -D "$P384_PROVIDER" > "$TEMP_DIR/provider" || fail 'could not load P-384 provider'
+	# The provider labels each point with both sc_auth identifiers. Only the
+	# script decides which keys are eligible. Never match by name or row order.
+	awk '
+		FILENAME == ARGV[1] { if ($1 == "p-384-ne") ids[$2] = 1; next }
+		FILENAME == ARGV[2] { count[$2]++; if ($1 == "p-384-ne") allowed[$2] = 1; next }
+		{
+			if ($1 != "ecdsa-sha2-nistp384" || NF != 3 || split($3, a, ":") != 3 ||
+			    a[1] != "sekey" || length(a[2]) != 40 || a[2] !~ /^[0-9A-F]+$/ ||
+			    length(a[3]) != 44 || a[3] !~ /^[A-Za-z0-9+\/]+=$/) exit 1
+			copies[a[2]]++
+			points[a[3]]++
+			if (ids[a[2]] && allowed[a[3]] && count[a[3]] == 1) {
+				key[a[2]] = $0
+				digest[a[2]] = a[3]
+			}
+		}
+		END { for (h in key) if (copies[h] == 1 && points[digest[h]] == 1) print key[h] }
+	' "$TEMP_DIR/identities" "$TEMP_DIR/sha256" "$TEMP_DIR/provider" > "$TEMP_DIR/p384.pub" ||
+		fail 'invalid P-384 provider output'
+	[ -s "$TEMP_DIR/p384.pub" ] || return 0
+	sort -o "$TEMP_DIR/p384.pub" "$TEMP_DIR/p384.pub"
+	"$SSH_KEYGEN" -E sha256 -lf "$TEMP_DIR/p384.pub" > "$TEMP_DIR/p384-fp" || fail 'invalid P-384 public key'
+	awk '{ split($3, a, ":"); print a[2], $2 }' "$TEMP_DIR/p384-fp" >> "$TEMP_DIR/identity-map"
 }
 
 print_keys() {
-	awk -v ssh_only="$1" '
-		FILENAME == ARGV[1] {
-			fingerprint[toupper($1)] = $2
-			next
-		}
-		FNR == 1 { next }
-		$1 ~ /-ne$/ && (!ssh_only || $1 == "p-256-ne") {
-			if (found)
-				print ""
-			print "Hash: " toupper($2)
+	awk -v agent="${1:-}" '
+		FILENAME == ARGV[1] { fp[$1] = $2; next }
+		FILENAME == ARGV[2] { loaded[$2] = 1; next }
+		{
+			if (agent && !(fp[$2] in loaded)) next
+			if (found++) print ""
+			print "Hash: " $2
 			print "Label: " $4
-			if ($1 != "p-256-ne")
-				value = "unavailable (not SSH-compatible)"
-			else if (fingerprint[toupper($2)] != "")
-				value = fingerprint[toupper($2)]
-			else
-				value = "unavailable"
-			print "Fingerprint: " value
-			found = 1
+			print "Fingerprint: " (fp[$2] != "" ? fp[$2] : "unavailable")
 		}
 		END {
-			if (!found) {
-				if (ssh_only)
-					print "No SSH-compatible keypairs found."
-				else
-					print "No SSH keypairs found."
-			}
+			if (!found) print (agent ? "No SSH-compatible keypairs found." : "No SSH keypairs found.")
 		}
-	' "$TEMP_DIR/identity-map" "$TEMP_DIR/identities"
-}
-
-list_keys() {
-	preflight
-	capture_identities || exit $?
-	build_identity_map || :
-	print_keys 0
+	' "$TEMP_DIR/identity-map" "${1:-/dev/null}" "$TEMP_DIR/identities"
 }
 
 generate_keypair() {
@@ -230,239 +189,177 @@ generate_keypair() {
 		'') usage_error 'LABEL must not be empty' ;;
 		-*) usage_error 'LABEL must not begin with a hyphen' ;;
 	esac
-
 	preflight
-	"$SC_AUTH" create-ctk-identity -l "$LABEL" -k p-256-ne -t bio
+	key_type=p-256-ne
+	if [ "${2:-}" = --p384 ]; then
+		require_p384_provider
+		key_type=p-384-ne
+	fi
+	"$SC_AUTH" create-ctk-identity -l "$LABEL" -k "$key_type" -t bio
 }
 
 delete_keypair() {
 	validate_hash "$1"
-	preflight
-	capture_identities || exit $?
-
-	if ! find_identity non-exportable; then
-		fail "no non-exportable keypair found for hash $HASH"
-	fi
-
-	build_identity_map || :
-	match_type=$(awk 'NR == 1 { print $1 }' "$TEMP_DIR/match")
-	match_label=$(awk 'NR == 1 { print $4 }' "$TEMP_DIR/match")
+	capture_identities "$HASH"
 	printf 'Keypair to delete permanently:\n' >&2
-	printf 'Hash: %s\n' "$HASH" >&2
-	printf 'Label: %s\n' "$match_label" >&2
-	if [ "$match_type" = p-256-ne ] && find_ssh_fingerprint; then
-		printf 'Fingerprint: %s\n' "$SSH_FINGERPRINT" >&2
-	elif [ "$match_type" = p-256-ne ]; then
-		printf 'Fingerprint: unavailable\n' >&2
-	else
-		printf 'Fingerprint: unavailable (not SSH-compatible)\n' >&2
-	fi
+	print_keys >&2
 	if ! printf "Type 'delete' to continue: " >/dev/tty 2>/dev/null; then
 		fail 'deletion requires an interactive terminal'
 	fi
-	if ! IFS= read -r confirmation </dev/tty; then
-		fail 'could not read confirmation from the terminal'
-	fi
+	IFS= read -r confirmation </dev/tty || fail 'could not read confirmation from the terminal'
 	if [ "$confirmation" != delete ]; then
 		printf 'Deletion cancelled.\n' >&2
 		return 0
 	fi
-
-	"$SC_AUTH" delete-ctk-identity -h "$HASH"
-	delete_status=$?
-	if [ "$delete_status" -eq 0 ]; then
-		printf 'Deleted keypair %s.\n' "$HASH" >&2
-		printf 'If it was loaded in ssh-agent, its stale entry may remain until the agent is refreshed.\n' >&2
-		return 0
-	fi
-
-	error "could not delete keypair $HASH"
-	return "$delete_status"
-}
-
-load_agent_keys() {
-	SSH_ASKPASS_REQUIRE=force \
-	SSH_ASKPASS=$TRUE \
-		"$SSH_ADD" -q -K -S "$PROVIDER"
-}
-
-count_overwrite_prompts() {
-	awk '
-		BEGIN { marker = "Overwrite (y/n)? " }
-		{
-			text = $0
-			while ((position = index(text, marker)) != 0) {
-				count++
-				text = substr(text, position + length(marker))
-			}
-		}
-		END { print count + 0 }
-	' "$TEMP_DIR/ssh-keygen-output"
-}
-
-archive_public_keys() {
-	# Collect every filename: fixed providers export distinct names (FB21992630).
-	# Older providers reuse id_ecdsa_sk_rk; archive before each overwrite.
-	set -- "$TEMP_DIR/export"/*.pub
-	[ -f "$1" ] || return 0
-
-	for public_key_file do
-		CANDIDATE_COUNT=$((CANDIDATE_COUNT + 1))
-		mv "$public_key_file" \
-			"$TEMP_DIR/candidates/$CANDIDATE_COUNT.pub" || return $?
-	done
-}
-
-find_exported_public_key() {
-	: >"$TEMP_DIR/exported-keys"
-	set -- "$TEMP_DIR/candidates"/*.pub
-	[ -f "$1" ] || return 1
-
-	for public_key_file do
-		cat "$public_key_file" >>"$TEMP_DIR/exported-keys" || return 3
-	done
-
-	"$SSH_KEYGEN" -E sha256 -lf "$TEMP_DIR/exported-keys" \
-		>"$TEMP_DIR/exported-fingerprints" 2>/dev/null || return 3
-
-	awk -v fingerprint="$SSH_FINGERPRINT" '
-		FILENAME == ARGV[1] {
-			if ($2 == fingerprint)
-				matching_line[FNR] = 1
-			next
-		}
-		matching_line[FNR] && $1 == "sk-ecdsa-sha2-nistp256@openssh.com" {
-			print $1, $2, "ssh:"
-			matches++
-		}
-		END { exit matches == 1 ? 0 : matches == 0 ? 1 : 2 }
-	' "$TEMP_DIR/exported-fingerprints" "$TEMP_DIR/exported-keys" \
-		>"$TEMP_DIR/export-match"
-}
-
-add_to_agent() {
-	preflight
-	capture_identities || exit $?
-	load_agent_keys || return $?
-	build_identity_map || :
-	printf 'SSH-compatible keypairs available to ssh-agent:\n'
-	print_keys 1
+	"$SC_AUTH" delete-ctk-identity -h "$HASH" || fail "could not delete keypair $HASH"
+	printf 'Deleted keypair %s.\n' "$HASH" >&2
+	printf 'If it was loaded in ssh-agent, its stale entry may remain until the agent is refreshed.\n' >&2
 }
 
 export_key() {
 	validate_hash "$1"
-	preflight
-	capture_identities || exit $?
-	[ -x "$SSH_KEYGEN" ] || fail "required command not found: $SSH_KEYGEN"
-	[ -r "$PROVIDER" ] || fail "SSH provider not found: $PROVIDER"
-
-	if ! find_identity p-256-ne; then
-		if find_identity non-exportable; then
-			fail 'Apple SSH supports exporting only p-256-ne identities'
-		fi
-		fail "no non-exportable identity found for hash $HASH"
+	capture_identities "$HASH"
+	if grep -q '^p-384-ne ' "$TEMP_DIR/identities"; then
+		[ -s "$TEMP_DIR/p384.pub" ] || fail "provider did not export identity $HASH"
+		awk '{ print $1, $2, "ssh:" }' "$TEMP_DIR/p384.pub"
+		return
 	fi
 
-	if ! build_identity_map || ! find_ssh_fingerprint; then
-		fail "could not map identity $HASH to an SSH fingerprint"
-	fi
-
-	mkdir -m 700 "$TEMP_DIR/export" "$TEMP_DIR/candidates" ||
-		fail 'could not prepare temporary export storage'
-	mkfifo "$TEMP_DIR/ssh-keygen-input" ||
-		fail 'could not prepare the SSH key export'
-	: >"$TEMP_DIR/ssh-keygen-output"
-	: >"$TEMP_DIR/ssh-keygen-error"
-
+	# Ask Apple for just this identity, so older versions cannot overwrite a
+	# previous id_ecdsa_sk_rk. Verify the fingerprint before printing anything.
+	fp=$(awk -v h="$HASH" '("x" $1) == ("x" h) { print $2 }' "$TEMP_DIR/identity-map")
+	[ -n "$fp" ] || fail "could not map identity $HASH to an SSH fingerprint"
+	mkdir "$TEMP_DIR/export"
 	(
 		cd "$TEMP_DIR/export" || exit 1
-		SSH_ASKPASS_REQUIRE=force \
-		SSH_ASKPASS=$TRUE \
-			exec "$SSH_KEYGEN" -K -w "$PROVIDER" -N '' -v \
-			<"$TEMP_DIR/ssh-keygen-input" \
-			>"$TEMP_DIR/ssh-keygen-output" \
-			2>"$TEMP_DIR/ssh-keygen-error"
-	) &
-	EXPORT_PID=$!
-
-	if ! exec 3>"$TEMP_DIR/ssh-keygen-input"; then
-		fail 'could not control the SSH key export'
-	fi
-
-	CANDIDATE_COUNT=0
-	handled_prompts=0
-	while kill -0 "$EXPORT_PID" 2>/dev/null; do
-		prompt_count=$(count_overwrite_prompts)
-		if [ "$prompt_count" -gt "$handled_prompts" ]; then
-			archive_public_keys || fail 'could not preserve an exported public key'
-			printf 'y\n' >&3 || fail 'could not continue the SSH key export'
-			handled_prompts=$((handled_prompts + 1))
-		else
-			sleep 0.1
-		fi
-	done
-
-	exec 3>&-
-	wait "$EXPORT_PID"
-	export_status=$?
-	EXPORT_PID=
-	if [ "$export_status" -ne 0 ]; then
-		[ ! -s "$TEMP_DIR/ssh-keygen-error" ] ||
-			cat "$TEMP_DIR/ssh-keygen-error" >&2
-		fail "could not export identity $HASH"
-	fi
-	archive_public_keys || fail 'could not preserve an exported public key'
-
-	find_exported_public_key
-	match_status=$?
-	case $match_status in
-		0) ;;
-		1) fail "SSH provider did not export identity $HASH" ;;
-		2) fail "SSH provider exported multiple entries for $SSH_FINGERPRINT" ;;
-		*) fail 'SSH provider returned an invalid public key' ;;
+		KEYCHAIN_CERTIFICATES=$HASH SSH_ASKPASS_REQUIRE=force SSH_ASKPASS=/usr/bin/true \
+			"$SSH_KEYGEN" -K -w "$SYSTEM_PROVIDER" -N '' </dev/null >/dev/null
+	) || fail "could not export identity $HASH"
+	set -- "$TEMP_DIR/export"/*.pub
+	[ "$#" -eq 1 ] && [ -s "$1" ] || fail "expected one public key for $HASH"
+	actual=$("$SSH_KEYGEN" -E sha256 -lf "$1") || fail 'invalid SSH public key'
+	case $actual in
+		"256 $fp "*) ;;
+		*) fail "provider did not export identity $HASH" ;;
 	esac
-
-	cat "$TEMP_DIR/export-match"
+	awk 'END { if (NR != 1 || $1 != "sk-ecdsa-sha2-nistp256@openssh.com") exit 1; print $1, $2, "ssh:" }' "$1" ||
+		fail 'invalid P-256 export'
 }
 
-if [ "$#" -eq 0 ]; then
-	usage
-	exit 0
-fi
+agent_keys() {
+	if ! "$SSH_ADD" -E sha256 "$1" > "$2"; then
+		[ "$(cat "$2")" = 'The agent has no identities.' ] || fail 'could not list ssh-agent identities'
+		: > "$2"
+	fi
+}
 
-OPTION=$1
-shift
+selection() {
+	awk -F: 'NF != 3 || length($3) != 44 { exit 1 }
+	    { printf "%s%s", (NR == 1 ? "" : ";"), $3 }' "$1" || fail 'invalid P-384 selection'
+}
 
+register_p384() {
+	SEKEY_SELECTION="sekey:$1." SSH_ASKPASS_REQUIRE=force SSH_ASKPASS="$askpass" \
+		"$SSH_ADD" -q -s "$P384_PROVIDER" || return 1
+	agent_keys -L "$TEMP_DIR/agent"
+	if ! awk 'FILENAME == ARGV[1] { loaded[$0] = 1; next } !($0 in loaded) { exit 1 }' \
+	    "$TEMP_DIR/agent" "$2"; then
+		"$SSH_ADD" -q -e "$P384_PROVIDER" || fail 'could not undo partial P-384 registration'
+		return 1
+	fi
+}
+
+refresh_p384() {
+	agent_keys -L "$TEMP_DIR/agent"
+	# A key already present under a different comment is not ours to replace.
+	awk 'FILENAME == ARGV[1] { loaded[$2] = $0; next }
+	    !($2 in loaded) || loaded[$2] == $0' "$TEMP_DIR/agent" "$TEMP_DIR/p384.pub" > "$TEMP_DIR/wanted"
+	# Even a deleted identity can remain in the agent. Bind its label to the
+	# 97-byte public point, and only ever unload by the fixed provider path.
+	awk '$1 == "ecdsa-sha2-nistp384" && NF == 3 && split($3, a, ":") == 3 &&
+	    a[1] == "sekey" && length(a[2]) == 40 && a[2] ~ /^[0-9A-F]+$/ && length(a[3]) == 44' \
+		"$TEMP_DIR/agent" > "$TEMP_DIR/candidates"
+	sort -o "$TEMP_DIR/candidates" "$TEMP_DIR/candidates"
+	cmp -s "$TEMP_DIR/candidates" "$TEMP_DIR/wanted" && return 0
+	while read -r type blob label; do
+		printf '%s\n' "$blob" | openssl base64 -d > "$TEMP_DIR/blob"
+		tail -c 97 "$TEMP_DIR/blob" > "$TEMP_DIR/point"
+		openssl dgst -sha256 -binary "$TEMP_DIR/point" > "$TEMP_DIR/digest"
+		digest=$(openssl base64 < "$TEMP_DIR/digest")
+		[ "${label##*:}" = "$digest" ] || continue
+		printf '%s %s %s\n' "$type" "$blob" "$label"
+	done < "$TEMP_DIR/candidates" > "$TEMP_DIR/previous"
+	cmp -s "$TEMP_DIR/previous" "$TEMP_DIR/wanted" && return 0
+	require_p384_provider
+	askpass=$(realpath "$0") || fail 'cannot locate sekey.sh for ssh-add'
+	[ -x "$askpass" ] || fail 'sekey.sh must be executable'
+	# Only full public keys still eligible for this provider may be restored.
+	comm -12 "$TEMP_DIR/previous" "$TEMP_DIR/wanted" > "$TEMP_DIR/restore"
+	want=$(selection "$TEMP_DIR/wanted")
+	old=$(selection "$TEMP_DIR/restore")
+	[ "${#want}" -le 1016 ] || fail 'P-384 selection exceeds the 22-key ssh-add limit'
+	if [ -s "$TEMP_DIR/previous" ]; then
+		"$SSH_ADD" -q -e "$P384_PROVIDER" || fail 'could not unload P-384 provider'
+	fi
+	if [ -n "$want" ] && ! register_p384 "$want" "$TEMP_DIR/wanted"; then
+		if [ -n "$old" ]; then
+			register_p384 "$old" "$TEMP_DIR/restore" || fail 'P-384 registration and restoration both failed'
+		fi
+		fail 'could not register P-384 keys'
+	fi
+}
+
+add_to_agent() {
+	capture_identities
+	if [ -n "$P384_PROVIDER" ]; then refresh_p384; fi
+	agent_keys -l "$TEMP_DIR/loaded"
+	awk '
+		FILENAME == ARGV[1] { fp[$1] = $2; next }
+		FILENAME == ARGV[2] { loaded[$2] = 1; next }
+		$1 == "p-256-ne" && ($2 in fp) && !(fp[$2] in loaded) { print $2 }
+	' "$TEMP_DIR/identity-map" "$TEMP_DIR/loaded" "$TEMP_DIR/identities" > "$TEMP_DIR/p256"
+	if [ -s "$TEMP_DIR/p256" ]; then
+		certificates=$(paste -sd ';' "$TEMP_DIR/p256")
+		[ -n "$certificates" ] || fail 'empty P-256 selection'
+		KEYCHAIN_CERTIFICATES=$certificates \
+			SSH_ASKPASS_REQUIRE=force SSH_ASKPASS=/usr/bin/true \
+			"$SSH_ADD" -q -K -S "$SYSTEM_PROVIDER" || fail 'could not register P-256 keys'
+		agent_keys -l "$TEMP_DIR/loaded"
+		awk 'FILENAME == ARGV[1] { fp[$1] = $2; next }
+		    FILENAME == ARGV[2] { loaded[$2] = 1; next }
+		    !(fp[$1] in loaded) { exit 1 }' "$TEMP_DIR/identity-map" "$TEMP_DIR/loaded" "$TEMP_DIR/p256" ||
+			fail 'ssh-agent did not load the selected P-256 keys'
+	fi
+	printf 'SSH-compatible keypairs available to ssh-agent:\n'
+	print_keys "$TEMP_DIR/loaded"
+}
+
+OPTION=${1:---help}
+if [ "$#" -gt 0 ]; then shift; fi
 case $OPTION in
 	-h | --help)
 		[ "$#" -eq 0 ] || usage_error 'help does not accept arguments'
-		usage
-		;;
+		usage ;;
 	--version)
 		[ "$#" -eq 0 ] || usage_error 'version does not accept arguments'
-		printf '%s %s\n' "$PROGRAM" "$VERSION"
-		;;
+		printf '%s %s\n' "$PROGRAM" "$VERSION" ;;
 	-l | --list-keys)
 		[ "$#" -eq 0 ] || usage_error 'list-keys does not accept arguments'
-		list_keys
-		;;
+		capture_identities
+		print_keys ;;
 	-c | --generate-keypair)
-		[ "$#" -eq 1 ] || usage_error 'generate-keypair requires exactly one LABEL'
-		generate_keypair "$1"
-		;;
+		if [ "${2:-}" = --p384 ] && [ -z "$P384_PROVIDER" ]; then usage_error 'unknown option: --p384'; fi
+		[ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --p384 ]; } ||
+			usage_error "generate-keypair requires LABEL${P384_PROVIDER:+ [--p384]}"
+		generate_keypair "$@" ;;
 	-d | --delete-keypair)
 		[ "$#" -eq 1 ] || usage_error 'delete-keypair requires exactly one HASH'
-		delete_keypair "$1"
-		;;
+		delete_keypair "$1" ;;
 	-e | --export-key)
 		[ "$#" -eq 1 ] || usage_error 'export-key requires exactly one HASH'
-		export_key "$1"
-		;;
+		export_key "$1" ;;
 	-a | --add-to-agent)
 		[ "$#" -eq 0 ] || usage_error 'add-to-agent does not accept arguments'
-		add_to_agent
-		;;
-	*)
-		usage_error "unknown option: $OPTION"
-		;;
+		add_to_agent ;;
+	*) usage_error "unknown option: $OPTION" ;;
 esac

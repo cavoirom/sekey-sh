@@ -14,10 +14,29 @@ Worked on:
 
 ## Installation
 
-### Use the script directly
+### Manually
 
-Take the [sekey.sh](./sekey.sh) and run it on your terminal. You can put its location in `$PATH` to
+Run make in the repository root:
+
+```
+make
+```
+
+Take the `./build/sekey.sh` and run it on your terminal. You can put its location in `$PATH` to
 run it anywhere without the full path.
+
+For P-384 support, run:
+
+```
+make p384
+```
+
+Install sekey provider to allowed path for default SSH agent:
+
+```
+sudo mkdir -p -m 755 /usr/local/lib
+sudo install -o root -g wheel -m 755 "./build/sekey-pkcs11.dylib" /usr/local/lib/sekey-pkcs11.dylib
+```
 
 ### MacPorts
 
@@ -27,6 +46,12 @@ Put the port inside `./macports/` to local ports tree, then install:
 port install sekey-sh
 ```
 
+For P-384 support, use `+p384` variant:
+
+```
+port install sekey-sh +p384
+```
+
 ### Homebrew
 
 ```
@@ -34,9 +59,16 @@ brew tap cavoirom/sekey-sh https://github.com/cavoirom/sekey-sh
 brew install cavoirom/sekey-sh/sekey-sh
 ```
 
+For P-384 support, use `--with-p384` option:
+
+```
+brew tap cavoirom/sekey-sh https://github.com/cavoirom/sekey-sh
+brew install cavoirom/sekey-sh/sekey-sh --with-p384
+```
+
 ## Usage
 
-Run `./sekey.sh -h` to see how to use it. This script works similar to
+Run `./build/sekey.sh -h` to see how to use it. This script works similar to
 [SeKey](https://github.com/sekey/sekey).
 
 Create the keypair with a memorizable label:
@@ -44,6 +76,16 @@ Create the keypair with a memorizable label:
 ```
 ./sekey.sh -c <label>
 ```
+
+This creates a P-256 key by default.
+
+To request a P-384 key (when built with P-384 support), use:
+
+```
+./sekey.sh -c <label> --p384
+```
+
+Note: `--p384` option is available only when build with P-384 support.
 
 List the created keypairs:
 
@@ -99,4 +141,4 @@ Thank you for the great works.
 
 ## License
 
-[Unlicense](https://unlicense.org/) - public domain.
+[Unlicense](https://unlicense.org/) - public domain. Except files in `./vendor` have their own licenses.
