@@ -3,36 +3,50 @@
 PortSystem          1.0
 PortGroup           github 1.0
 
-github.setup        cavoirom sekey-sh 0.1.1
+github.setup        cavoirom sekey-sh 0.2.0
 github.tarball_from archive
 revision            0
 
 categories          security
 platforms           {darwin >= 25}
-supported_archs     noarch
 license             public-domain
 maintainers         {@cavoirom} openmaintainer
 
-description         Manage SSH keypairs stored in Apple Secure Enclave
+description         Manage non-exportable SSH keys on macOS
 
 long_description    sekey.sh creates non-exportable, Touch ID-protected SSH \
-                    keypairs in the Apple Secure Enclave, lists and deletes \
+                    keypairs with CryptoTokenKit, lists and deletes \
                     them, exports their public keys, and adds them to \
                     ssh-agent. It requires macOS 26 or newer.
 
-checksums           rmd160  d77a7dd22597a8edab583869834e055ef2fe9694 \
-                    sha256  0b380947827ff2029ef28246ba4ffeb080b5ddc29925beb55f65dc278e1cd83e \
-                    size    190161
+checksums           rmd160  4ad415fef7fba35e5d82c9de72159dfb86d06e8b \
+                    sha256  75a389357ad6aab0955f0ff359b92b0d60e6dc1d8e1373b253e62cbafc57a166 \
+                    size    210670
 
 use_configure       no
 
-build {}
+variant p384 description {Build the P-384 SSH provider} {
+    build.target    p384
+    build.env       CC=${configure.cc} \
+                    "CFLAGS=${configure.cflags} [get_canonical_archflags cc]"
 
-destroot {
-    xinstall -m 0755 ${worksrcpath}/sekey.sh ${destroot}${prefix}/bin/sekey.sh
+    notes "
+To enable P-384 or update it after an upgrade, install the provider where Apple’s SSH agent can load it:
+  sudo mkdir -p -m 755 /usr/local/lib \\
+      && sudo install -o root -g wheel -m 755 \\
+          \"${prefix}/libexec/sekey-sh/sekey-pkcs11.dylib\" \\
+          \"/usr/local/lib/sekey-pkcs11.dylib\"
+"
 }
 
-notes "
-After creating keypairs, run 'sekey.sh -a' to add them to ssh-agent.
-Do not run sekey.sh with sudo.
-"
+if {![variant_isset p384]} {
+    supported_archs noarch
+}
+
+destroot {
+    xinstall -m 0755 ${worksrcpath}/build/sekey.sh ${destroot}${prefix}/bin/sekey.sh
+    if {[variant_isset p384]} {
+        xinstall -d ${destroot}${prefix}/libexec/sekey-sh
+        xinstall -m 0755 ${worksrcpath}/build/sekey-pkcs11.dylib ${destroot}${prefix}/libexec/sekey-sh/
+    }
+}

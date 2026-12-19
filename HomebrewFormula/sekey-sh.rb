@@ -1,24 +1,34 @@
 class SekeySh < Formula
-  desc "Manage SSH keypairs stored in Apple Secure Enclave"
+  desc "Manage non-exportable SSH keys on macOS"
   homepage "https://github.com/cavoirom/sekey-sh"
-  url "https://github.com/cavoirom/sekey-sh/archive/refs/tags/0.1.1.tar.gz"
-  sha256 "0b380947827ff2029ef28246ba4ffeb080b5ddc29925beb55f65dc278e1cd83e"
+  url "https://github.com/cavoirom/sekey-sh/archive/refs/tags/0.2.0.tar.gz"
+  sha256 "75a389357ad6aab0955f0ff359b92b0d60e6dc1d8e1373b253e62cbafc57a166"
   license "Unlicense"
+
+  option "with-p384", "Build the P-384 SSH provider"
 
   depends_on macos: :tahoe
 
   def install
-    bin.install "sekey.sh"
+    system "make", build.with?("p384") ? "p384" : "all"
+    bin.install "build/sekey.sh"
+    libexec.install "build/sekey-pkcs11.dylib" if build.with?("p384")
   end
 
   def caveats
+    return unless build.with?("p384")
+
     <<~EOS
-      After creating keypairs, run 'sekey.sh -a' to add them to ssh-agent.
-      Do not run sekey.sh with sudo.
+      To enable P-384 or update it after an upgrade, install the provider where Apple’s SSH agent can load it:
+        sudo mkdir -p -m 755 /usr/local/lib \\
+            && sudo install -o root -g wheel -m 755 \\
+                "#{opt_libexec}/sekey-pkcs11.dylib" \\
+                "/usr/local/lib/sekey-pkcs11.dylib"
     EOS
   end
 
   test do
     assert_equal "sekey.sh #{version}", shell_output("#{bin}/sekey.sh --version").chomp
+    assert_equal (libexec/"sekey-pkcs11.dylib").file?, shell_output("#{bin}/sekey.sh -h").include?("--p384")
   end
 end
